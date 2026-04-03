@@ -1,0 +1,225 @@
+const BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+
+type JsonObject = Record<string, unknown>;
+
+async function get<T>(path: string): Promise<T> {
+  const res = await fetch(`${BASE}${path}`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`API ${path} -> ${res.status}`);
+  return res.json() as Promise<T>;
+}
+
+function stringOrNull(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+function numberOrNull(value: unknown): number | null {
+  return typeof value === "number" ? value : null;
+}
+
+export interface Product {
+  asin: string;
+  title: string;
+  brand: string | null;
+  category: string | null;
+  updated_at: string | null;
+}
+
+export interface ProductDetail extends Product {
+  latest_price: number | null;
+  buy_box_events: number;
+}
+
+export interface PricePoint {
+  asin: string;
+  seller_name: string | null;
+  location: string | null;
+  price: number | null;
+  availability: string | null;
+  captured_at: string;
+}
+
+export interface Seller {
+  seller_id?: string;
+  seller_name: string;
+  rating: number | null;
+  fulfillment_type: string | null;
+}
+
+export interface SellerRanking {
+  seller_name: string;
+  buy_box_win_rate_pct: number;
+  market_share_pct: number;
+}
+
+export interface BuyBoxEvent {
+  asin: string;
+  seller_name: string;
+  location: string | null;
+  price: number | null;
+  captured_at: string;
+}
+
+export interface Offer {
+  asin: string;
+  title: string;
+  seller_name: string;
+  location: string | null;
+  offer_price: number | null;
+  is_buy_box: boolean;
+  is_fba: boolean;
+  availability: string | null;
+  captured_at: string;
+}
+
+export interface Alert {
+  alert_type: string;
+  asin: string;
+  seller_name: string | null;
+  location: string | null;
+  severity: string;
+  message: string;
+  created_at: string;
+}
+
+export interface AnalyticsSummary {
+  price_points: number;
+  products_tracked: number;
+  average_market_price: number | null;
+  min_price_seller: { seller_name: string; offer_price: number; asin: string } | null;
+  frequent_price_changers: { seller_name: string; changes: number }[];
+  buy_box_win_rate: { seller_name: string; win_rate_pct: number }[];
+  undercutting_events: { asin: string; seller_name: string; price: number; undercut_pct: number }[];
+  seller_market_share: { seller_name: string; market_share_pct: number }[];
+}
+
+export interface PriceTrend {
+  asin: string;
+  trends: { date: string; seller_name: string; price: number }[];
+  overall_min: number;
+  overall_max: number;
+  overall_avg: number;
+}
+
+export interface BuyBoxOwnership {
+  asin: string;
+  seller_name: string;
+  events: number;
+  total: number;
+  ownership_pct: number;
+}
+
+function normalizeOffer(raw: JsonObject): Offer {
+  return {
+    asin: String(raw.asin ?? ""),
+    title: typeof raw.title === "string" ? raw.title : "",
+    seller_name: String(raw.seller_name ?? raw.name ?? ""),
+    location: stringOrNull(raw.location),
+    offer_price: numberOrNull(raw.price),
+    is_buy_box: Boolean(raw.is_buybox ?? raw.is_buy_box),
+    is_fba: Boolean(raw.is_fba),
+    availability: stringOrNull(raw.availability),
+    captured_at: String(raw.timestamp ?? raw.captured_at ?? ""),
+  };
+}
+
+export function normalizeAlert(raw: JsonObject): Alert {
+  const condition =
+    typeof raw.condition === "object" && raw.condition !== null
+      ? (raw.condition as JsonObject)
+      : {};
+
+  return {
+    alert_type: typeof condition.type === "string" ? condition.type : "alert",
+    asin: String(raw.asin ?? ""),
+    seller_name: stringOrNull(raw.seller_name),
+    location: stringOrNull(raw.location),
+    severity: typeof raw.severity === "string" ? raw.severity : "info",
+    message: String(raw.message ?? ""),
+    created_at: String(raw.triggered_at ?? raw.created_at ?? ""),
+  };
+}
+
+function normalizeSummary(raw: JsonObject): AnalyticsSummary {
+  const minPriceSeller =
+    typeof raw.min_price_seller === "object" && raw.min_price_seller !== null
+      ? (raw.min_price_seller as JsonObject)
+      : null;
+
+  return {
+    price_points: typeof raw.price_points === "number" ? raw.price_points : 0,
+    products_tracked: typeof raw.products_tracked === "number" ? raw.products_tracked : 0,
+    average_market_price: numberOrNull(raw.average_market_price),
+    min_price_seller: minPriceSeller
+      ? {
+          seller_name: String(minPriceSeller.seller_name ?? ""),
+          offer_price:
+            numberOrNull(minPriceSeller.offer_price) ?? numberOrNull(minPriceSeller.price) ?? 0,
+          asin: String(minPriceSeller.asin ?? ""),
+        }
+      : null,
+    frequent_price_changers: Array.isArray(raw.frequent_price_changers)
+      ? (raw.frequent_price_changers as AnalyticsSummary["frequent_price_changers"])
+      : [],
+    buy_box_win_rate: Array.isArray(raw.buy_box_win_rate)
+      ? (raw.buy_box_win_rate as AnalyticsSummary["buy_box_win_rate"])
+      : [],
+    undercutting_events: Array.isArray(raw.undercutting_events)
+      ? (raw.undercutting_events as AnalyticsSummary["undercutting_events"])
+      : [],
+    seller_market_share: Array.isArray(raw.seller_market_share)
+      ? (raw.seller_market_share as AnalyticsSummary["seller_market_share"])
+      : [],
+  };
+}
+
+export const api = {
+  products: () => get<Product[]>("/products"),
+  product: (asin: string) => get<ProductDetail>(`/product/${asin}`),
+  priceHistory: async (asin: string, loc?: string) => {
+    const rows = await get<JsonObject[]>(`/price-history/${asin}${loc ? `?location=${loc}` : ""}`);
+    return rows.map((row) => ({
+      asin: String(row.asin ?? ""),
+      seller_name: stringOrNull(row.seller_name),
+      location: stringOrNull(row.location),
+      price: numberOrNull(row.price),
+      availability: stringOrNull(row.availability),
+      captured_at: String(row.timestamp ?? row.captured_at ?? ""),
+    })) as PricePoint[];
+  },
+  sellers: async () => {
+    const rows = await get<JsonObject[]>("/sellers");
+    return rows.map((row) => ({
+      seller_id: stringOrNull(row.seller_id) ?? undefined,
+      seller_name: String(row.name ?? row.seller_name ?? ""),
+      rating: numberOrNull(row.rating),
+      fulfillment_type: stringOrNull(row.fulfillment_type),
+    })) as Seller[];
+  },
+  sellerRanking: () => get<SellerRanking[]>("/sellers/ranking"),
+  buyBoxHistory: (asin: string) => get<BuyBoxEvent[]>(`/buy-box-history/${asin}`),
+  buyBoxCurrent: () => get<BuyBoxEvent[]>("/buy-box/current"),
+  offers: async (asin: string, loc?: string) => {
+    const rows = await get<JsonObject[]>(`/listings/${asin}${loc ? `?location=${loc}` : ""}`);
+    return rows.map(normalizeOffer);
+  },
+  marketSnapshot: async () => {
+    const rows = await get<JsonObject[]>("/market/snapshot");
+    return rows.map(normalizeOffer);
+  },
+  alerts: async (limit = 100) => {
+    const rows = await get<JsonObject[]>(`/alerts?limit=${limit}`);
+    return rows.map(normalizeAlert);
+  },
+  summary: async (asin?: string) => {
+    const raw = await get<JsonObject>(`/analytics/summary${asin ? `?asin=${asin}` : ""}`);
+    return normalizeSummary(raw);
+  },
+  priceTrends: (asin: string) => get<PriceTrend>(`/analytics/price-trends/${asin}`),
+  undercutting: () => get<AnalyticsSummary["undercutting_events"]>("/analytics/undercutting"),
+  buyBoxOwnership: () => get<BuyBoxOwnership[]>("/analytics/buy-box-ownership"),
+  heatmap: (asin?: string) =>
+    get<Record<string, number | string | null>[]>(`/analytics/heatmap${asin ? `?asin=${asin}` : ""}`),
+  health: () => get<{ status: string }>("/health"),
+};
+
+export const WS_URL = `${BASE.replace(/^http/, "ws")}/ws/alerts`;

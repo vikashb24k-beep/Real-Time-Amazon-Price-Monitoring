@@ -136,6 +136,26 @@ def finish_scrape_run(run_id: str, status: str, products_found: int, notes: str 
     )
 
 
+def cleanup_stale_scrape_runs(stale_after_minutes: int = 10) -> int:
+    """Mark abandoned running jobs as failed after a reasonable grace period."""
+
+    cutoff = utc_now() - timedelta(minutes=stale_after_minutes)
+    result = get_database()["scrape_runs"].update_many(
+        {
+            "status": "running",
+            "started_at": {"$lt": cutoff},
+        },
+        {
+            "$set": {
+                "status": "failed",
+                "finished_at": utc_now(),
+                "notes": "Marked failed because a previous scraper process did not finish cleanly.",
+            }
+        },
+    )
+    return int(result.modified_count)
+
+
 def upsert_product(asin: str, title: str, search_keyword: str, product_url: str, updated_at: str | datetime) -> None:
     timestamp = normalize_timestamp(updated_at)
     get_database()["products"].update_one(

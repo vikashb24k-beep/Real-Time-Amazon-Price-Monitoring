@@ -12,13 +12,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote_plus, urljoin
+from urllib.parse import parse_qs, quote_plus, urlparse
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 from bs4 import BeautifulSoup, Tag
 
 from config import SETTINGS
-from database import finish_scrape_run, init_database, save_snapshot, start_scrape_run
+from database import cleanup_stale_scrape_runs, finish_scrape_run, init_database, save_snapshot, start_scrape_run
 
 
 def human_delay() -> None:
@@ -80,6 +80,68 @@ def seller_names_match(left: str | None, right: str | None) -> bool:
     return normalize(left) == normalize(right)
 
 
+def normalize_match_text(value: str | None) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", clean_text(value).lower()).strip()
+
+
+def build_canonical_product_url(asin: str) -> str:
+    return f"https://www.amazon.in/dp/{asin}"
+
+
+def extract_search_requirements(search_keyword: str) -> dict[str, list[str]]:
+    tokens = normalize_match_text(search_keyword).split()
+    brand_terms = [token for token in tokens if token in {"skf"}]
+    model_terms = [token for token in tokens if any(char.isdigit() for char in token)]
+    return {"brand_terms": brand_terms, "model_terms": model_terms}
+
+
+def extract_matchable_href_text(href: str) -> str:
+    if not href:
+        return ""
+
+    parsed = urlparse(href)
+    parts = [parsed.path]
+    nested_paths = parse_qs(parsed.query).get("url", [])
+    if nested_paths:
+        parts.append(urlparse(nested_paths[0]).path)
+    return " ".join(part for part in parts if part)
+
+
+def is_relevant_search_result(title: str, href: str, search_keyword: str) -> bool:
+    requirements = extract_search_requirements(search_keyword)
+    candidate = normalize_match_text(f"{title} {extract_matchable_href_text(href)}")
+    if requirements["brand_terms"] and not any(term in candidate for term in requirements["brand_terms"]):
+        return False
+    if requirements["model_terms"] and not any(term in candidate for term in requirements["model_terms"]):
+        return False
+    return True
+
+
+def is_relevant_product_title(title: str, search_keyword: str) -> bool:
+    requirements = extract_search_requirements(search_keyword)
+    candidate = normalize_match_text(title)
+    if requirements["brand_terms"] and not all(term in candidate for term in requirements["brand_terms"]):
+        return False
+    if requirements["model_terms"] and not all(term in candidate for term in requirements["model_terms"]):
+        return False
+    return True
+
+
+def is_continue_shopping_page(soup: BeautifulSoup) -> bool:
+    text = clean_text(soup.get_text(" ", strip=True)).lower()
+    title = clean_text(soup.title.get_text(" ", strip=True) if soup.title else "").lower()
+    return "continue shopping" in text and title in {"amazon.in", "amazon.in: online shopping india"}
+
+
+def fetch_with_http_retry(url: str, *, user_agent: str, referer: str | None = None) -> BeautifulSoup:
+    fallback_client = create_http_client(user_agent=user_agent)
+    try:
+        html = fallback_client.get_html(url, referer=referer)
+    finally:
+        fallback_client.close()
+    return BeautifulSoup(html, "lxml")
+
+
 @dataclass(slots=True)
 class PageClient:
     mode: str
@@ -97,13 +159,15 @@ class PageClient:
         *,
         wait_selector: str | None = None,
         referer: str | None = None,
+        wait_timeout: int | None = None,
     ) -> str:
         if self.driver is not None:
             self.driver.get(url)
             human_delay()
             if wait_selector and self.components:
+                timeout_seconds = wait_timeout if wait_timeout is not None else SETTINGS.page_timeout_seconds
                 try:
-                    self.components["WebDriverWait"](self.driver, SETTINGS.page_timeout_seconds).until(
+                    self.components["WebDriverWait"](self.driver, timeout_seconds).until(
                         self.components["EC"].presence_of_element_located(
                             (self.components["By"].CSS_SELECTOR, wait_selector)
                         )
@@ -257,6 +321,40 @@ def detect_amazon_block(soup: BeautifulSoup, url: str) -> None:
         )
 
 
+def load_product_soup(client: PageClient, url: str, *, referer: str | None = None) -> BeautifulSoup:
+    html = client.get_html(url, wait_selector="#productTitle, #title", referer=referer, wait_timeout=8)
+    soup = BeautifulSoup(html, "lxml")
+    detect_amazon_block(soup, url)
+
+    if soup.select_one("#productTitle, #title span"):
+        return soup
+
+    if is_continue_shopping_page(soup) or client.mode == "selenium":
+        retried_soup = fetch_with_http_retry(url, user_agent=client.user_agent, referer=referer)
+        detect_amazon_block(retried_soup, url)
+        if retried_soup.select_one("#productTitle, #title span"):
+            return retried_soup
+
+    return soup
+
+
+def load_offers_soup(client: PageClient, url: str, *, referer: str | None = None) -> BeautifulSoup:
+    html = client.get_html(url, wait_selector="div.aod-offer", referer=referer, wait_timeout=8)
+    soup = BeautifulSoup(html, "lxml")
+    detect_amazon_block(soup, url)
+
+    if soup.select("div.aod-offer"):
+        return soup
+
+    if is_continue_shopping_page(soup) or client.mode == "selenium":
+        retried_soup = fetch_with_http_retry(url, user_agent=client.user_agent, referer=referer)
+        detect_amazon_block(retried_soup, url)
+        if retried_soup.select("div.aod-offer"):
+            return retried_soup
+
+    return soup
+
+
 def load_selenium_components() -> dict[str, Any]:
     """Import Selenium only when the scraper is actually used.
 
@@ -379,23 +477,31 @@ def create_page_client(headless: bool = True, *, backend: str = "auto") -> PageC
         raise ValueError(f"Unsupported backend '{backend}'.")
 
     shared_user_agent = SETTINGS.random_user_agent()
-    if normalized_backend in {"auto", "selenium"}:
+    if normalized_backend == "selenium":
         try:
             return create_selenium_client(headless=headless, user_agent=shared_user_agent)
         except Exception as exc:
-            if normalized_backend == "selenium":
-                raise
-            print(f"Selenium startup failed: {exc}")
-            print("Falling back to HTTP mode for this run.")
+            raise RuntimeError(f"Selenium backend could not start: {exc}") from exc
 
     return create_http_client(user_agent=shared_user_agent)
+
+
+def ensure_selenium_fallback(
+    fallback_client: PageClient | None,
+    *,
+    headless: bool,
+    user_agent: str,
+) -> PageClient:
+    if fallback_client is not None:
+        return fallback_client
+    return create_selenium_client(headless=headless, user_agent=user_agent)
 
 
 def search_products(client: PageClient, search_keyword: str) -> list[dict[str, Any]]:
     """Open Amazon search and collect basic product information."""
 
     search_url = f"https://www.amazon.in/s?k={quote_plus(search_keyword)}"
-    html = client.get_html(search_url, wait_selector="div.s-result-item[data-asin]")
+    html = client.get_html(search_url, wait_selector="div.s-result-item[data-asin]", wait_timeout=12)
     soup = BeautifulSoup(html, "lxml")
     detect_amazon_block(soup, search_url)
     results: list[dict[str, Any]] = []
@@ -429,8 +535,11 @@ def search_products(client: PageClient, search_keyword: str) -> list[dict[str, A
 
         if not title or not link:
             continue
+        href = link.get("href", "")
+        if not is_relevant_search_result(title, href, search_keyword):
+            continue
 
-        product_url = urljoin("https://www.amazon.in", link.get("href", ""))
+        product_url = build_canonical_product_url(asin)
         results.append(
             {
                 "asin": asin,
@@ -461,14 +570,13 @@ def extract_product_detail(
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Visit the product page and offer page for richer product data."""
 
-    html = client.get_html(
-        basic_result["product_url"],
-        wait_selector="#productTitle, #title",
-        referer=f"https://www.amazon.in/s?k={quote_plus(basic_result['search_keyword'])}",
-    )
-    soup = BeautifulSoup(html, "lxml")
-    detect_amazon_block(soup, basic_result["product_url"])
+    search_referer = f"https://www.amazon.in/s?k={quote_plus(basic_result['search_keyword'])}"
+    soup = load_product_soup(client, basic_result["product_url"], referer=search_referer)
     title = first_text(soup, ["#productTitle", "#title span"]) or basic_result["title"]
+    if not is_relevant_product_title(title, basic_result["search_keyword"]):
+        raise RuntimeError(
+            f"Skipping unrelated result for '{basic_result['search_keyword']}': {title}"
+        )
     price = parse_price(
         first_text(
             soup,
@@ -529,9 +637,7 @@ def extract_offers_page(
     """Load the Amazon offer listing page and capture visible sellers."""
 
     offers_url = f"https://www.amazon.in/gp/offer-listing/{asin}"
-    html = client.get_html(offers_url, wait_selector="div.aod-offer", referer=referer)
-    soup = BeautifulSoup(html, "lxml")
-    detect_amazon_block(soup, offers_url)
+    soup = load_offers_soup(client, offers_url, referer=referer)
 
     offers: list[dict[str, Any]] = []
     for card in soup.select("div.aod-offer"):
@@ -584,10 +690,17 @@ def run_monitoring_job(
     """Run the full scraping pipeline for all configured SKF models."""
 
     init_database()
+    cleaned_runs = cleanup_stale_scrape_runs()
+    if cleaned_runs:
+        print(f"Cleaned up {cleaned_runs} stale scrape run(s).")
     active_models = models or SETTINGS.default_models
     use_headless = SETTINGS.headless_browser if headless is None else headless
     client = create_page_client(headless=use_headless, backend=backend)
-    print(f"Scraper backend: {client.mode}")
+    fallback_client: PageClient | None = None
+    if backend == "auto":
+        print(f"Scraper backend: {client.mode} (auto mode)")
+    else:
+        print(f"Scraper backend: {client.mode}")
 
     products_saved = 0
     alerts_raised = 0
@@ -599,7 +712,22 @@ def run_monitoring_job(
             run_id = start_scrape_run(search_keyword)
 
             try:
-                search_results = search_products(client, search_keyword)
+                try:
+                    search_results = search_products(client, search_keyword)
+                except Exception as exc:
+                    if backend == "auto" and client.mode == "http":
+                        print(f"HTTP search failed for '{search_keyword}': {exc}")
+                        fallback_client = ensure_selenium_fallback(
+                            fallback_client,
+                            headless=use_headless,
+                            user_agent=client.user_agent,
+                        )
+                        client = fallback_client
+                        print("Switched to Selenium fallback for the remaining queries.")
+                        search_results = search_products(client, search_keyword)
+                    else:
+                        raise
+
                 for result in search_results:
                     asin = result["asin"]
                     if asin in processed_asins:
@@ -607,6 +735,21 @@ def run_monitoring_job(
 
                     try:
                         snapshot, offers = extract_product_detail(client, result)
+                    except Exception as exc:
+                        if backend == "auto" and client.mode == "http":
+                            print(f"Retrying ASIN {asin} with Selenium fallback: {exc}")
+                            fallback_client = ensure_selenium_fallback(
+                                fallback_client,
+                                headless=use_headless,
+                                user_agent=client.user_agent,
+                            )
+                            client = fallback_client
+                            print("Switched to Selenium fallback for the remaining product pages.")
+                            snapshot, offers = extract_product_detail(client, result)
+                        else:
+                            raise
+
+                    try:
                         alerts = save_snapshot(
                             snapshot,
                             offers,
@@ -636,6 +779,8 @@ def run_monitoring_job(
                 print(f"Search failed for '{search_keyword}': {exc}")
     finally:
         client.close()
+        if fallback_client is not None and fallback_client is not client:
+            fallback_client.close()
 
     return {"products_saved": products_saved, "alerts_raised": alerts_raised}
 
@@ -657,7 +802,7 @@ def main() -> None:
         "--backend",
         choices=["auto", "selenium", "http"],
         default="auto",
-        help="Choose Selenium, plain HTTP, or auto-fallback if Chrome cannot start.",
+        help="Choose HTTP, Selenium, or auto mode (HTTP first with Selenium fallback).",
     )
     args = parser.parse_args()
 

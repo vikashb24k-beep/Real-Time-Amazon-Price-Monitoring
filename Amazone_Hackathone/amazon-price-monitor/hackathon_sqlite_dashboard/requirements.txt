@@ -7,3 +7,4 @@ webdriver-manager>=4.0.2
 apscheduler>=3.10
 pymongo>=4.8
 mongomock>=4.1
+python-dotenv>=1.0

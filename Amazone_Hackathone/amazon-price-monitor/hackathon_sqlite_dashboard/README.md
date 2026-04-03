@@ -86,6 +86,12 @@ The app works with these defaults:
 - `MONGO_URI=mongodb://localhost:27017/`
 - `MONGO_DB_NAME=amazon_price_monitor`
 
+You can create a local env file inside `hackathon_sqlite_dashboard`:
+
+```powershell
+Copy-Item .env.example .env
+```
+
 You can also run a no-server demo mode:
 
 ```powershell
@@ -107,6 +113,20 @@ streamlit run app.py
 
 ```powershell
 python scraper.py --models 6205 6203 6202
+```
+
+The default `auto` mode is now the recommended real-data path:
+- it starts with fast HTTP requests
+- it switches to Selenium automatically if Amazon blocks a query or page
+
+```powershell
+python scraper.py --models 6205 6203 6202 --backend auto
+```
+
+If you want the fastest mode and are okay with possible Amazon 503 blocks on some searches, force plain HTTP:
+
+```powershell
+python scraper.py --models 6205 6203 6202 --backend http
 ```
 
 If you want to see the browser window:
@@ -133,6 +153,7 @@ Optional overrides for local browser paths:
 - `CHROME_BINARY=C:\Program Files\Google\Chrome\Application\chrome.exe`
 
 When Selenium startup fails, a verbose ChromeDriver log is written under `data\selenium\`.
+The scraper now normalizes search results to canonical Amazon product URLs, skips unrelated non-SKF matches, and uses HTTP-first auto fallback for faster live collection.
 
 ### 7. Run the scheduler every hour
 

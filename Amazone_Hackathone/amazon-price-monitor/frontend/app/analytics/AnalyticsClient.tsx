@@ -41,7 +41,7 @@ export default function AnalyticsClient() {
     ? Object.keys(heatmap[0]).filter(k => k !== "seller_name")
     : [];
   
-  const LOCATION_LABELS:Record<string,string>= {"600001":"Chennai","560001":"Bangalore","110001":"Delhi"};
+  const LOCATION_LABELS:Record<string,string>= {"600001":"Chennai","400001":"Mumbai","560001":"Bangalore","110001":"Delhi"};
 
   function cellColor(val:number|null|undefined):string {
     if(val==null) return 'var(--bg-surface)';

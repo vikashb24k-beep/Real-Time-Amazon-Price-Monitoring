@@ -20,7 +20,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-import random
 from datetime import datetime, timezone
 from urllib.parse import urlencode
 
@@ -29,18 +28,10 @@ from bs4 import BeautifulSoup
 
 from amazon_monitor.items import ProductSnapshotItem
 from amazon_monitor.utils.fingerprint import apply_stealth, human_mouse_movement, random_scroll
+from config.locations import location_headers, playwright_context_name
 from config.settings import get_settings
 
 logger = logging.getLogger(__name__)
-
-# Pincode → (city, state) mapping for request headers
-_PINCODE_MAP: dict[str, tuple[str, str]] = {
-    "600001": ("Chennai", "Tamil Nadu"),
-    "560001": ("Bangalore", "Karnataka"),
-    "110001": ("Delhi", "Delhi"),
-    "400001": ("Mumbai", "Maharashtra"),
-    "700001": ("Kolkata", "West Bengal"),
-}
 
 
 class SearchSpider(scrapy.Spider):
@@ -60,6 +51,7 @@ class SearchSpider(scrapy.Spider):
     def __init__(
         self,
         queries: str | None = None,
+        locations: str | None = None,
         max_pages: int = 5,
         *args,
         **kwargs,
@@ -71,7 +63,11 @@ class SearchSpider(scrapy.Spider):
             if queries
             else list(settings.scrape_queries)
         )
-        self._locations: list[str] = list(settings.location_pincodes)
+        self._locations: list[str] = (
+            [location.strip() for location in locations.split(",") if location.strip()]
+            if locations
+            else list(settings.location_pincodes)
+        )
         self._max_pages = int(max_pages)
 
     # ── 1. Seed requests ──────────────────────────────────────────────────────
@@ -90,7 +86,7 @@ class SearchSpider(scrapy.Spider):
                         page_num=1,
                         page_coroutines=self._search_coroutines(),
                     ),
-                    headers=self._location_headers(location),
+                    headers=location_headers(location),
                 )
 
     # ── 2. Parse search results page ─────────────────────────────────────────
@@ -119,7 +115,7 @@ class SearchSpider(scrapy.Spider):
                     asin=asin,
                     page_coroutines=self._product_coroutines(),
                 ),
-                headers=self._location_headers(response.meta.get("location", "")),
+                headers=location_headers(response.meta.get("location", "")),
             )
 
         # ── Pagination ────────────────────────────────────────────────────────
@@ -137,7 +133,7 @@ class SearchSpider(scrapy.Spider):
                         page_num=page_num + 1,
                         page_coroutines=self._search_coroutines(),
                     ),
-                    headers=self._location_headers(response.meta.get("location", "")),
+                    headers=location_headers(response.meta.get("location", "")),
                 )
 
     # ── 3. Parse product detail ───────────────────────────────────────────────
@@ -226,10 +222,10 @@ class SearchSpider(scrapy.Spider):
                 "item": item,
                 "location": location,
                 "playwright": True,
-                "playwright_context": "default",
+                "playwright_context": playwright_context_name(location),
                 "playwright_page_coroutines": self._offers_coroutines(),
             },
-            headers=self._location_headers(location),
+            headers=location_headers(location),
         )
 
     # ── 4. Parse offer listing ────────────────────────────────────────────────
@@ -316,7 +312,7 @@ class SearchSpider(scrapy.Spider):
         page_coroutines = kwargs.pop("page_coroutines", [])
         meta: dict = {
             "playwright": True,
-            "playwright_context": "default",
+            "playwright_context": playwright_context_name(kwargs.get("location", "")),
             "playwright_include_page": False,
         }
         if page_coroutines:
@@ -353,20 +349,6 @@ class SearchSpider(scrapy.Spider):
             PageMethod("wait_for_load_state", "domcontentloaded"),
             PageMethod("evaluate", "window.scrollBy(0, 400)"),
         ]
-
-    @staticmethod
-    def _location_headers(pincode: str) -> dict:
-        """
-        Amazon uses the 'x-amz-checkout-csrf-token' cookie / 'X-Requested-With'
-        for pincode-based routing.  Simpler approach: set a pincode cookie
-        that Amazon reads for delivery address context.
-        """
-        return {
-            "Cookie": f"x-main=; i18n-prefs=INR; lc-acbin=en_IN; "
-                      f"session-id=; ubid-acbin=; sp-cdn=L5Z9:IN; "
-                      f"pincode={pincode}",
-            "Accept-Language": "en-IN,en;q=0.9",
-        }
 
     @staticmethod
     def _text(value: str | None) -> str | None:

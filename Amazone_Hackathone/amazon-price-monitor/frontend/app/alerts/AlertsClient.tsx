@@ -14,7 +14,7 @@ const SEV_STYLES: Record<string,{bg:string,border:string,color:string,icon:React
 const TYPE_COLORS: Record<string,string> = {
   price_drop:'#ef4444', buy_box_change:'#8b5cf6', undercut:'#f59e0b', stock_change:'#06b6d4',
 };
-const LOCATION_LABELS:Record<string,string>= {"600001":"Chennai","560001":"Bangalore","110001":"Delhi"};
+const LOCATION_LABELS:Record<string,string>= {"600001":"Chennai","400001":"Mumbai","560001":"Bangalore","110001":"Delhi"};
 
 function Loader(){return <div style={{display:'flex',justifyContent:'center',padding:60}}><div className="animate-spin" style={{width:28,height:28,borderRadius:'50%',border:'3px solid var(--border)',borderTopColor:'#3b82f6'}}/></div>}
 

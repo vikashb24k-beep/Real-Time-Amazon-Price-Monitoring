@@ -138,7 +138,7 @@ scrape_jobs  → (asin, ts), status, failed (partial)
 ## 🚀 Quick Start
 
 ### Prerequisites
-- Python 3.11+ · Node.js 20+ · PostgreSQL 15+ (or SQLite for dev)
+- Python 3.11+ · Node.js 20+ · PostgreSQL 15+
 
 ### 1 — Set up Python environment
 
@@ -153,17 +153,25 @@ playwright install chromium
 
 ```bash
 cp .env.example .env
+# PostgreSQL is the single source of truth for this project
 # Set DATABASE_URL, PROXY_POOL, alert emails, etc.
+```
+
+### Local Docker Bootstrap
+
+```bash
+# Start PostgreSQL + Redis for local host-run development
+python scripts/start_local_stack.py
+
+# Or run the main app stack in Docker
+python scripts/start_local_stack.py --full-stack
 ```
 
 ### 3 — Initialise the database
 
 ```bash
 # PostgreSQL (runs schema.sql automatically on first start)
-export DATABASE_URL="postgresql://user:pass@localhost:5432/price_monitor"
-
-# Or SQLite for local dev (no setup needed)
-export DATABASE_URL="sqlite:///amazon_monitor.db"
+export DATABASE_URL="postgresql+psycopg2://postgres:postgres@localhost:5432/amazon_monitor"
 
 # Seed 30 days of realistic demo data
 python -m database.seed --force
@@ -197,6 +205,10 @@ python -m scheduler.scheduler \
 ## 🐳 Docker Compose (Full Stack)
 
 ```bash
+# Recommended local bootstrap helper
+python scripts/start_local_stack.py --full-stack
+
+# Or use raw compose commands directly
 docker compose up -d
 
 # Seed demo data
@@ -346,7 +358,7 @@ docker compose logs -f api scheduler
 
 | Variable | Default | Description |
 |---|---|---|
-| `DATABASE_URL` | `sqlite:///amazon_monitor.db` | DB connection string |
+| `DATABASE_URL` | `postgresql+psycopg2://postgres:postgres@localhost:5432/amazon_monitor` | DB connection string |
 | `REDIS_URL` | `redis://localhost:6379/0` | Redis (cache + Celery) |
 | `SCRAPE_QUERIES` | `SKF bearing 6205,...` | Comma-separated search terms |
 | `LOCATION_PINCODES` | `600001,560001,110001` | Pincodes to geo-simulate |

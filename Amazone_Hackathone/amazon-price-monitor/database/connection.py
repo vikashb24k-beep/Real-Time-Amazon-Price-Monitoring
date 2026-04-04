@@ -1,9 +1,9 @@
 """
 Database connection bootstrapping.
 
-Supports both:
-  - PostgreSQL (production)  — full schema from schema.sql
-  - SQLite     (dev/testing) — in-memory or file-based, ORM-only (no PG views)
+PostgreSQL is the primary database for this project and receives the full
+schema from schema.sql. SQLite remains available only as a lightweight
+fallback for tests and temporary local experiments.
 """
 from __future__ import annotations
 

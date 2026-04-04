@@ -26,6 +26,7 @@ import scrapy
 from bs4 import BeautifulSoup
 
 from amazon_monitor.items import ProductSnapshotItem
+from config.locations import location_headers, playwright_context_name
 from config.settings import get_settings
 
 logger = logging.getLogger(__name__)
@@ -44,12 +45,17 @@ class ProductDetailSpider(scrapy.Spider):
         self,
         asins: str | None = None,
         asin_file: str | None = None,
+        locations: str | None = None,
         *args,
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
         settings = get_settings()
-        self._locations: list[str] = list(settings.location_pincodes)
+        self._locations: list[str] = (
+            [location.strip() for location in locations.split(",") if location.strip()]
+            if locations
+            else list(settings.location_pincodes)
+        )
 
         asin_list: list[str] = []
         if asins:
@@ -76,17 +82,12 @@ class ProductDetailSpider(scrapy.Spider):
                     f"https://www.amazon.in/dp/{asin}",
                     callback=self.parse_product,
                     errback=self.handle_error,
-                    meta={
-                        "asin":     asin,
-                        "location": location,
-                        "playwright": True,
-                        "playwright_context": "default",
-                        "playwright_page_coroutines": self._page_coroutines(),
-                    },
-                    headers={
-                        "Accept-Language": "en-IN,en;q=0.9",
-                        "Cookie": f"i18n-prefs=INR; lc-acbin=en_IN; pincode={location}",
-                    },
+                    meta=self._playwright_meta(
+                        asin=asin,
+                        location=location,
+                        page_coroutines=self._page_coroutines(),
+                    ),
+                    headers=location_headers(location),
                 )
 
     # ── Parse product detail ──────────────────────────────────────────────────
@@ -172,8 +173,10 @@ class ProductDetailSpider(scrapy.Spider):
                 "item":     item,
                 "location": location,
                 "playwright": True,
-                "playwright_context": "default",
+                "playwright_context": playwright_context_name(location),
+                "playwright_page_coroutines": self._offers_coroutines(),
             },
+            headers=location_headers(location),
         )
 
     # ── Parse offer listing ───────────────────────────────────────────────────
@@ -251,6 +254,27 @@ class ProductDetailSpider(scrapy.Spider):
             PageMethod("wait_for_selector", "#productTitle", timeout=20_000),
             PageMethod("evaluate", "window.scrollBy(0, Math.floor(Math.random()*500+200))"),
         ]
+
+    @staticmethod
+    def _offers_coroutines():
+        from scrapy_playwright.page import PageMethod
+        return [
+            PageMethod("wait_for_load_state", "domcontentloaded"),
+            PageMethod("evaluate", "window.scrollBy(0, 400)"),
+        ]
+
+    @staticmethod
+    def _playwright_meta(**kwargs) -> dict:
+        page_coroutines = kwargs.pop("page_coroutines", [])
+        meta: dict = {
+            "playwright": True,
+            "playwright_context": playwright_context_name(kwargs.get("location", "")),
+            "playwright_include_page": False,
+        }
+        if page_coroutines:
+            meta["playwright_page_coroutines"] = page_coroutines
+        meta.update(kwargs)
+        return meta
 
     @staticmethod
     def _is_blocked(response) -> bool:

@@ -14,6 +14,7 @@ import { api, AnalyticsSummary, Alert, Offer, BuyBoxEvent, Product } from "@/lib
 const COLORS = ["#3b82f6", "#8b5cf6", "#06b6d4", "#10b981", "#f59e0b", "#ef4444"];
 const LOCATION_LABELS: Record<string, string> = {
   "600001": "Chennai",
+  "400001": "Mumbai",
   "560001": "Bangalore",
   "110001": "Delhi",
 };

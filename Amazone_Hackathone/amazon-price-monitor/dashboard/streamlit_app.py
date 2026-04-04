@@ -39,6 +39,7 @@ def _format_currency(value: float | None) -> str:
 def _location_label(pincode: str) -> str:
     labels = {
         "600001": "600001 Chennai",
+        "400001": "400001 Mumbai",
         "560001": "560001 Bangalore",
         "110001": "110001 Delhi",
     }

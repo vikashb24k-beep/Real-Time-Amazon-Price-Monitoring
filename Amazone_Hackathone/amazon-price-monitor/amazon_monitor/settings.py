@@ -7,6 +7,7 @@ pipelines, and Playwright integration.
 from __future__ import annotations
 
 from config.settings import get_settings
+from config.locations import LOCATION_DETAILS, build_playwright_contexts
 from amazon_monitor.utils.fingerprint import random_viewport
 
 app_settings = get_settings()
@@ -96,19 +97,7 @@ PLAYWRIGHT_LAUNCH_OPTIONS = {
 }
 PLAYWRIGHT_DEFAULT_NAVIGATION_TIMEOUT = 45_000   # ms
 PLAYWRIGHT_CONTEXTS = {
-    "default": {
-        "viewport": _vp,
-        "locale": "en-IN",
-        "timezone_id": "Asia/Kolkata",
-        "geolocation": {"longitude": 80.2707, "latitude": 13.0827},  # Chennai
-        "permissions": ["geolocation"],
-        "java_script_enabled": True,
-        "bypass_csp": True,
-        "color_scheme": "light",
-        "extra_http_headers": {
-            "Accept-Language": "en-IN,en;q=0.9",
-        },
-    }
+    **build_playwright_contexts(list(LOCATION_DETAILS), _vp)
 }
 
 # ── Default headers ────────────────────────────────────────────────────────────

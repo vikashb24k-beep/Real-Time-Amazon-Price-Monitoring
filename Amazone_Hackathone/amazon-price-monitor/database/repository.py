@@ -14,6 +14,7 @@ import pandas as pd
 from sqlalchemy import func, select, text, update
 from sqlalchemy.orm import Session, sessionmaker
 
+from config.locations import city_state_for_pincode
 from database.models import (
     Alert,
     AlertRule,
@@ -25,17 +26,6 @@ from database.models import (
     ScrapeJob,
     Seller,
 )
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-PINCODE_CITY_MAP: dict[str, tuple[str, str]] = {
-    "600001": ("Chennai", "Tamil Nadu"),
-    "560001": ("Bangalore", "Karnataka"),
-    "110001": ("Delhi", "Delhi"),
-    "400001": ("Mumbai", "Maharashtra"),
-    "580009": ("Hubli", "Karnataka"),
-}
 
 UTC = timezone.utc
 
@@ -497,7 +487,7 @@ class MonitoringRepository:
     # Read — Buy-box history
     # -----------------------------------------------------------------------
 
-    def get_buy_box_history(self, asin: str) -> list[dict]:
+    def get_buy_box_history(self, asin: str, location: str | None = None) -> list[dict]:
         with self.session_factory() as session:
             stmt = (
                 select(BuyBoxHistory, Seller, Location)
@@ -506,6 +496,8 @@ class MonitoringRepository:
                 .where(BuyBoxHistory.asin == asin)
                 .order_by(BuyBoxHistory.captured_at.asc())
             )
+            if location:
+                stmt = stmt.where(Location.pincode == location)
             return [
                 {
                     "asin": asin,
@@ -518,11 +510,16 @@ class MonitoringRepository:
                 for bb, s, loc in session.execute(stmt).all()
             ]
 
-    def buy_box_frame(self, asin: str | None = None) -> pd.DataFrame:
+    def buy_box_frame(
+        self,
+        asin: str | None = None,
+        location: str | None = None,
+    ) -> pd.DataFrame:
         with self.session_factory() as session:
             stmt = (
                 select(
                     BuyBoxHistory.asin,
+                    BuyBoxHistory.seller_id,
                     Seller.name.label("seller_name"),
                     Location.pincode.label("location"),
                     BuyBoxHistory.price,
@@ -534,9 +531,15 @@ class MonitoringRepository:
             )
             if asin:
                 stmt = stmt.where(BuyBoxHistory.asin == asin)
+            if location:
+                stmt = stmt.where(Location.pincode == location)
             rows = session.execute(stmt).all()
-            df = pd.DataFrame(rows, columns=["asin", "seller_name", "location", "price", "captured_at"])
+            df = pd.DataFrame(
+                rows,
+                columns=["asin", "seller_id", "seller_name", "location", "price", "captured_at"],
+            )
             if not df.empty:
+                df["price"] = pd.to_numeric(df["price"], errors="coerce")
                 df["captured_at"] = pd.to_datetime(df["captured_at"], utc=True)
             return df
 
@@ -738,13 +741,36 @@ class MonitoringRepository:
                 "review_count": 129,
                 "is_fba": False,
                 "fulfillment_type": "FBM",
-                "location": "560001",
+                "location": "400001",
                 "captured_at": datetime(2026, 3, 15, 11, 0, tzinfo=UTC),
                 "offers": [
                     {"seller_id": "INDUSTRIAL_HUB_01", "seller_name": "Industrial Hub",
                      "price": 420.0, "is_buybox": False, "is_fba": True, "seller_rating": 4.4},
                     {"seller_id": "BEARING_WORLD_02", "seller_name": "Bearing World",
                      "price": 408.0, "is_buybox": True, "is_fba": False, "seller_rating": 4.1},
+                ],
+            },
+            {
+                "asin": "B0SKF6205",
+                "title": "SKF 6205 Deep Groove Ball Bearing",
+                "brand": "SKF",
+                "category": "Bearings",
+                "price": 414.0,
+                "mrp": 480.0,
+                "seller_id": "PRECISION_TRADERS_03",
+                "seller_name": "Precision Traders",
+                "availability": "In stock",
+                "rating": 4.5,
+                "review_count": 132,
+                "is_fba": True,
+                "fulfillment_type": "FBA",
+                "location": "110001",
+                "captured_at": datetime(2026, 3, 15, 11, 30, tzinfo=UTC),
+                "offers": [
+                    {"seller_id": "PRECISION_TRADERS_03", "seller_name": "Precision Traders",
+                     "price": 414.0, "is_buybox": True, "is_fba": True, "seller_rating": 4.3},
+                    {"seller_id": "INDUSTRIAL_HUB_01", "seller_name": "Industrial Hub",
+                     "price": 420.0, "is_buybox": False, "is_fba": True, "seller_rating": 4.4},
                 ],
             },
             {
@@ -836,7 +862,7 @@ class MonitoringRepository:
             return None
         location = session.scalar(select(Location).where(Location.pincode == pincode))
         if location is None:
-            city, state = PINCODE_CITY_MAP.get(pincode, (None, None))
+            city, state = city_state_for_pincode(pincode)
             location = Location(pincode=pincode, city=city, state=state)
             session.add(location)
             session.flush()

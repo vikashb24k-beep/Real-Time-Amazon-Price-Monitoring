@@ -53,10 +53,84 @@ export interface SellerRanking {
 
 export interface BuyBoxEvent {
   asin: string;
-  seller_name: string;
+  seller_id?: string;
+  seller_name: string | null;
   location: string | null;
+  city?: string | null;
   price: number | null;
   captured_at: string;
+}
+
+export interface BuyBoxLocationSnapshot {
+  location: string | null;
+  city: string | null;
+  seller_id: string | null;
+  seller_name: string | null;
+  price: number | null;
+  captured_at: string;
+  gap_to_lowest_price: number | null;
+  is_lowest_price_location: boolean;
+  seller_switched: boolean;
+  previous_seller_name: string | null;
+  previous_price: number | null;
+  latest_price_change_pct: number | null;
+  matches_cross_location_consensus: boolean;
+}
+
+export interface BuyBoxLocationMetric {
+  location: string | null;
+  city: string | null;
+  current_seller_name: string | null;
+  current_price: number | null;
+  switch_count: number;
+  price_change_events: number;
+  significant_price_changes: number;
+  min_price: number | null;
+  max_price: number | null;
+  avg_price: number | null;
+  latest_price_change_pct: number | null;
+  last_switch_at: string | null;
+}
+
+export interface BuyBoxSellerSwitch {
+  location: string | null;
+  city: string | null;
+  previous_seller_name: string | null;
+  new_seller_name: string | null;
+  previous_price: number | null;
+  new_price: number | null;
+  captured_at: string;
+}
+
+export interface BuyBoxPriceFluctuation {
+  location: string | null;
+  city: string | null;
+  seller_name: string | null;
+  previous_price: number | null;
+  new_price: number | null;
+  change_pct: number | null;
+  significant: boolean;
+  captured_at: string;
+}
+
+export interface BuyBoxLocationIntelligence {
+  asin: string;
+  title: string | null;
+  refreshed_at: string | null;
+  significant_change_pct: number;
+  summary: {
+    location_count: number;
+    distinct_current_sellers: number;
+    same_seller_across_locations: boolean;
+    current_price_spread: number | null;
+    total_switch_events: number;
+    total_price_change_events: number;
+  };
+  current_by_location: BuyBoxLocationSnapshot[];
+  location_metrics: BuyBoxLocationMetric[];
+  timeline: BuyBoxEvent[];
+  recent_seller_switches: BuyBoxSellerSwitch[];
+  recent_price_fluctuations: BuyBoxPriceFluctuation[];
 }
 
 export interface Offer {
@@ -289,8 +363,29 @@ export const api = {
     })) as Seller[];
   },
   sellerRanking: () => get<SellerRanking[]>("/sellers/ranking"),
-  buyBoxHistory: (asin: string) => get<BuyBoxEvent[]>(`/buy-box-history/${asin}`),
-  buyBoxCurrent: () => get<BuyBoxEvent[]>("/buy-box/current"),
+  buyBoxHistory: (asin: string, location?: string) =>
+    get<BuyBoxEvent[]>(`/buy-box-history/${asin}${location ? `?location=${location}` : ""}`),
+  buyBoxCurrent: (options?: { asin?: string; locations?: string[] }) => {
+    const params = new URLSearchParams();
+    if (options?.asin) params.set("asin", options.asin);
+    if (options?.locations?.length) params.set("locations", options.locations.join(","));
+    const query = params.toString();
+    return get<BuyBoxEvent[]>(`/buy-box/current${query ? `?${query}` : ""}`);
+  },
+  buyBoxLocationIntelligence: (
+    asin: string,
+    options?: { locations?: string[]; significantChangePct?: number },
+  ) => {
+    const params = new URLSearchParams();
+    if (options?.locations?.length) params.set("locations", options.locations.join(","));
+    if (typeof options?.significantChangePct === "number") {
+      params.set("significant_change_pct", String(options.significantChangePct));
+    }
+    const query = params.toString();
+    return get<BuyBoxLocationIntelligence>(
+      `/analytics/buy-box-location-intelligence/${asin}${query ? `?${query}` : ""}`,
+    );
+  },
   offers: async (asin: string, loc?: string) => {
     const rows = await get<JsonObject[]>(`/listings/${asin}${loc ? `?location=${loc}` : ""}`);
     return rows.map(normalizeOffer);

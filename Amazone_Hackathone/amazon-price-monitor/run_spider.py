@@ -80,6 +80,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Path to a file with one ASIN per line (product spider only)",
     )
+    parser.add_argument(
+        "--locations",
+        default=None,
+        help="Comma-separated pincodes to monitor, e.g. 600001,110001,400001",
+    )
     return parser
 
 
@@ -94,6 +99,8 @@ def main() -> None:
         spider_kwargs: dict = {"max_pages": args.max_pages}
         if args.queries:
             spider_kwargs["queries"] = args.queries
+        if args.locations:
+            spider_kwargs["locations"] = args.locations
         logger.info("Starting SearchSpider  (max_pages=%d)", args.max_pages)
         process.crawl(SearchSpider, **spider_kwargs)
 
@@ -107,6 +114,8 @@ def main() -> None:
             spider_kwargs["asins"] = args.asins
         if args.asin_file:
             spider_kwargs["asin_file"] = args.asin_file
+        if args.locations:
+            spider_kwargs["locations"] = args.locations
         logger.info("Starting ProductDetailSpider (ASINs=%s file=%s)", args.asins, args.asin_file)
         process.crawl(ProductDetailSpider, **spider_kwargs)
 

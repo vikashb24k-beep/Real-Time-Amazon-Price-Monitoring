@@ -11,6 +11,7 @@ from typing import Any
 
 import pandas as pd
 
+from config.locations import city_for_pincode
 from config.settings import get_settings
 from database.repository import MonitoringRepository
 
@@ -643,6 +644,244 @@ class AnalyticsService:
             values=price_col,
             aggfunc="min",
         )
+
+    # -----------------------------------------------------------------------
+    # Buy-box location intelligence
+    # -----------------------------------------------------------------------
+
+    def current_buy_box_snapshot(
+        self,
+        asin: str | None = None,
+        locations: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """
+        Return the latest buy-box row per ASIN × location.
+        """
+        frame = self.repo.buy_box_frame(asin)
+        if frame.empty:
+            return []
+
+        if locations:
+            frame = frame[frame["location"].isin(locations)].copy()
+            if frame.empty:
+                return []
+
+        ordered_locations = list(dict.fromkeys(locations or settings.location_pincodes))
+        order_map = {location: index for index, location in enumerate(ordered_locations)}
+        latest = (
+            frame.sort_values("captured_at")
+            .groupby(["asin", "location"], dropna=False, as_index=False)
+            .tail(1)
+            .assign(location_order=lambda df: df["location"].map(order_map).fillna(len(order_map)))
+            .sort_values(["asin", "location_order", "captured_at"])
+        )
+        latest["city"] = latest["location"].map(city_for_pincode)
+
+        return [
+            {
+                "asin": row["asin"],
+                "seller_id": row.get("seller_id"),
+                "seller_name": row.get("seller_name"),
+                "location": row.get("location"),
+                "city": row.get("city"),
+                "price": float(row["price"]) if pd.notna(row["price"]) else None,
+                "captured_at": row["captured_at"].isoformat()
+                if hasattr(row["captured_at"], "isoformat")
+                else str(row["captured_at"]),
+            }
+            for _, row in latest.iterrows()
+        ]
+
+    def build_buy_box_location_intelligence(
+        self,
+        asin: str,
+        locations: list[str] | None = None,
+        significant_change_pct: float | None = None,
+    ) -> dict[str, Any]:
+        """
+        Compare current buy-box winners across locations, plus switches and price
+        changes over time for a single ASIN.
+        """
+        threshold_pct = significant_change_pct or settings.price_drop_threshold_pct
+        frame = self.repo.buy_box_frame(asin)
+        product = self.repo.get_product(asin)
+
+        if locations:
+            frame = frame[frame["location"].isin(locations)].copy()
+
+        if frame.empty:
+            return {
+                "asin": asin,
+                "title": product.get("title") if product else None,
+                "refreshed_at": None,
+                "significant_change_pct": threshold_pct,
+                "summary": {
+                    "location_count": 0,
+                    "distinct_current_sellers": 0,
+                    "same_seller_across_locations": False,
+                    "current_price_spread": None,
+                    "total_switch_events": 0,
+                    "total_price_change_events": 0,
+                },
+                "current_by_location": [],
+                "location_metrics": [],
+                "timeline": [],
+                "recent_seller_switches": [],
+                "recent_price_fluctuations": [],
+            }
+
+        frame = frame.sort_values(["location", "captured_at"]).copy()
+        ordered_locations = list(dict.fromkeys(locations or settings.location_pincodes))
+        order_map = {location: index for index, location in enumerate(ordered_locations)}
+        frame["city"] = frame["location"].map(city_for_pincode)
+        frame["prev_seller_id"] = frame.groupby("location")["seller_id"].shift(1)
+        frame["prev_seller_name"] = frame.groupby("location")["seller_name"].shift(1)
+        frame["prev_price"] = frame.groupby("location")["price"].shift(1)
+        frame["seller_switched"] = frame["prev_seller_id"].notna() & (
+            frame["seller_id"] != frame["prev_seller_id"]
+        )
+        frame["price_changed"] = frame["prev_price"].notna() & (frame["price"] != frame["prev_price"])
+        frame["price_change_pct"] = (
+            (frame["price"] - frame["prev_price"])
+            .div(frame["prev_price"])
+            .mul(100)
+            .round(2)
+        )
+        frame["abs_price_change_pct"] = frame["price_change_pct"].abs()
+        frame["significant_price_change"] = (
+            frame["price_changed"] & (frame["abs_price_change_pct"] >= threshold_pct)
+        )
+
+        latest = (
+            frame.groupby("location", dropna=False, as_index=False)
+            .tail(1)
+            .assign(location_order=lambda df: df["location"].map(order_map).fillna(len(order_map)))
+            .sort_values(["location_order", "captured_at"])
+        )
+        current_lowest_price = float(latest["price"].min())
+        current_highest_price = float(latest["price"].max())
+        current_sellers = latest["seller_name"].dropna().tolist()
+        current_by_location: list[dict[str, Any]] = []
+        for _, row in latest.iterrows():
+            current_by_location.append(
+                {
+                    "location": row.get("location"),
+                    "city": row.get("city"),
+                    "seller_id": row.get("seller_id"),
+                    "seller_name": row.get("seller_name"),
+                    "price": float(row["price"]) if pd.notna(row["price"]) else None,
+                    "captured_at": row["captured_at"].isoformat()
+                    if hasattr(row["captured_at"], "isoformat")
+                    else str(row["captured_at"]),
+                    "gap_to_lowest_price": round(float(row["price"] - current_lowest_price), 2),
+                    "is_lowest_price_location": float(row["price"]) == current_lowest_price,
+                    "seller_switched": bool(row.get("seller_switched", False)),
+                    "previous_seller_name": row.get("prev_seller_name"),
+                    "previous_price": (
+                        float(row["prev_price"]) if pd.notna(row.get("prev_price")) else None
+                    ),
+                    "latest_price_change_pct": (
+                        float(row["price_change_pct"]) if pd.notna(row.get("price_change_pct")) else None
+                    ),
+                    "matches_cross_location_consensus": row.get("seller_name") in current_sellers
+                    and current_sellers.count(row.get("seller_name")) == max(
+                        current_sellers.count(name) for name in set(current_sellers)
+                    ),
+                }
+            )
+
+        location_metrics: list[dict[str, Any]] = []
+        for location, group in frame.groupby("location", dropna=False):
+            current = group.iloc[-1]
+            location_metrics.append(
+                {
+                    "location": location,
+                    "city": current.get("city"),
+                    "current_seller_name": current.get("seller_name"),
+                    "current_price": float(current["price"]) if pd.notna(current["price"]) else None,
+                    "switch_count": int(group["seller_switched"].sum()),
+                    "price_change_events": int(group["price_changed"].sum()),
+                    "significant_price_changes": int(group["significant_price_change"].sum()),
+                    "min_price": round(float(group["price"].min()), 2),
+                    "max_price": round(float(group["price"].max()), 2),
+                    "avg_price": round(float(group["price"].mean()), 2),
+                    "latest_price_change_pct": (
+                        float(current["price_change_pct"]) if pd.notna(current.get("price_change_pct")) else None
+                    ),
+                    "last_switch_at": (
+                        group.loc[group["seller_switched"], "captured_at"].max().isoformat()
+                        if group["seller_switched"].any()
+                        else None
+                    ),
+                }
+            )
+        location_metrics.sort(key=lambda item: order_map.get(str(item["location"]), len(order_map)))
+
+        switch_rows = frame[frame["seller_switched"]].sort_values("captured_at", ascending=False)
+        recent_seller_switches = [
+            {
+                "location": row.get("location"),
+                "city": row.get("city"),
+                "previous_seller_name": row.get("prev_seller_name"),
+                "new_seller_name": row.get("seller_name"),
+                "previous_price": float(row["prev_price"]) if pd.notna(row.get("prev_price")) else None,
+                "new_price": float(row["price"]) if pd.notna(row["price"]) else None,
+                "captured_at": row["captured_at"].isoformat()
+                if hasattr(row["captured_at"], "isoformat")
+                else str(row["captured_at"]),
+            }
+            for _, row in switch_rows.head(20).iterrows()
+        ]
+
+        price_change_rows = frame[frame["price_changed"]].sort_values("captured_at", ascending=False)
+        recent_price_fluctuations = [
+            {
+                "location": row.get("location"),
+                "city": row.get("city"),
+                "seller_name": row.get("seller_name"),
+                "previous_price": float(row["prev_price"]) if pd.notna(row.get("prev_price")) else None,
+                "new_price": float(row["price"]) if pd.notna(row["price"]) else None,
+                "change_pct": float(row["price_change_pct"]) if pd.notna(row.get("price_change_pct")) else None,
+                "significant": bool(row.get("significant_price_change", False)),
+                "captured_at": row["captured_at"].isoformat()
+                if hasattr(row["captured_at"], "isoformat")
+                else str(row["captured_at"]),
+            }
+            for _, row in price_change_rows.head(20).iterrows()
+        ]
+
+        timeline = [
+            {
+                "captured_at": row["captured_at"].isoformat()
+                if hasattr(row["captured_at"], "isoformat")
+                else str(row["captured_at"]),
+                "location": row.get("location"),
+                "city": row.get("city"),
+                "seller_name": row.get("seller_name"),
+                "price": float(row["price"]) if pd.notna(row["price"]) else None,
+            }
+            for _, row in frame.iterrows()
+        ]
+
+        return {
+            "asin": asin,
+            "title": product.get("title") if product else None,
+            "refreshed_at": latest["captured_at"].max().isoformat(),
+            "significant_change_pct": threshold_pct,
+            "summary": {
+                "location_count": int(latest["location"].nunique()),
+                "distinct_current_sellers": int(latest["seller_name"].nunique()),
+                "same_seller_across_locations": int(latest["seller_name"].nunique()) == 1,
+                "current_price_spread": round(current_highest_price - current_lowest_price, 2),
+                "total_switch_events": int(frame["seller_switched"].sum()),
+                "total_price_change_events": int(frame["price_changed"].sum()),
+            },
+            "current_by_location": current_by_location,
+            "location_metrics": location_metrics,
+            "timeline": timeline,
+            "recent_seller_switches": recent_seller_switches,
+            "recent_price_fluctuations": recent_price_fluctuations,
+        }
 
     # -----------------------------------------------------------------------
     # Buy-box ownership %

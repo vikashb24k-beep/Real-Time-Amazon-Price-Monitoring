@@ -11,6 +11,7 @@ import random
 import re
 from datetime import datetime, timedelta, timezone
 
+from config.locations import DEFAULT_LOCATION_PINCODES
 from config.settings import get_settings
 from database.connection import init_database
 from database.repository import MonitoringRepository
@@ -42,7 +43,7 @@ SELLERS = [
     {"seller_id": "MEGAMART_IND_06",      "name": "MegaMart Industrial", "rating": 4.2, "fulfillment": "FBM"},
 ]
 
-LOCATIONS = ["600001", "560001", "110001"]
+LOCATIONS = list(DEFAULT_LOCATION_PINCODES)
 
 # Base prices per product (INR)
 BASE_PRICES: dict[str, float] = {

@@ -7,6 +7,7 @@ import { api, Product, ProductDetail } from "@/lib/api";
 
 const LOCATION_LABELS: Record<string, string> = {
   "600001": "Chennai",
+  "400001": "Mumbai",
   "560001": "Bangalore",
   "110001": "Delhi",
 };

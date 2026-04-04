@@ -17,6 +17,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from dotenv import load_dotenv
+from config.locations import DEFAULT_LOCATION_PINCODES
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -67,7 +68,10 @@ class AppSettings:
 
     # ── Infrastructure ────────────────────────────────────────────────────────
     database_url: str = field(
-        default_factory=lambda: os.getenv("DATABASE_URL", "sqlite:///amazon_monitor.db")
+        default_factory=lambda: os.getenv(
+            "DATABASE_URL",
+            "postgresql+psycopg2://postgres:postgres@localhost:5432/amazon_monitor",
+        )
     )
     redis_url: str = field(
         default_factory=lambda: os.getenv("REDIS_URL", "redis://localhost:6379/0")
@@ -84,7 +88,7 @@ class AppSettings:
         )
     )
     location_pincodes: list[str] = field(
-        default_factory=lambda: _csv("LOCATION_PINCODES", ["600001", "560001", "110001"])
+        default_factory=lambda: _csv("LOCATION_PINCODES", list(DEFAULT_LOCATION_PINCODES))
     )
     proxy_pool: list[str] = field(
         default_factory=lambda: _csv("PROXY_POOL", [])

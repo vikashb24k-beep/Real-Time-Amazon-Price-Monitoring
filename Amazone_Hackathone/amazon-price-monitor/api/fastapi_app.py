@@ -337,21 +337,42 @@ def get_market_snapshot() -> list[dict]:
     tags=["BuyBox"],
     summary="Buy-box ownership history for one ASIN",
 )
-def get_buy_box_history(asin: str) -> list[dict]:
-    return repository.get_buy_box_history(asin)
+def get_buy_box_history(
+    asin: str,
+    location: str | None = Query(default=None),
+) -> list[dict]:
+    return repository.get_buy_box_history(asin, location=location)
 
 
 @app.get(
     "/buy-box/current",
     tags=["BuyBox"],
-    summary="Current buy-box winner per product",
+    summary="Current buy-box winner per product and location",
 )
-def get_current_buy_box() -> list[dict]:
-    frame = repository.buy_box_frame()
-    if frame.empty:
-        return []
-    latest = frame.sort_values("captured_at").groupby("asin").tail(1)
-    return latest.where(latest.notna(), None).to_dict(orient="records")
+def get_current_buy_box(
+    asin: str | None = Query(default=None),
+    locations: str | None = Query(default=None, description="Comma-separated pincodes"),
+) -> list[dict]:
+    selected_locations = [value.strip() for value in (locations or "").split(",") if value.strip()] or None
+    return analytics.current_buy_box_snapshot(asin=asin, locations=selected_locations)
+
+
+@app.get(
+    "/analytics/buy-box-location-intelligence/{asin}",
+    tags=["BuyBox"],
+    summary="Cross-location buy-box comparison, switches, and price fluctuations for one ASIN",
+)
+def get_buy_box_location_intelligence(
+    asin: str,
+    locations: str | None = Query(default=None, description="Comma-separated pincodes"),
+    significant_change_pct: float = Query(default=5.0, ge=0.1, le=100.0),
+) -> dict:
+    selected_locations = [value.strip() for value in (locations or "").split(",") if value.strip()] or None
+    return analytics.build_buy_box_location_intelligence(
+        asin,
+        locations=selected_locations,
+        significant_change_pct=significant_change_pct,
+    )
 
 
 @app.get(

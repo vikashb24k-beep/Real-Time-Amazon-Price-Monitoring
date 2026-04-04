@@ -8,14 +8,14 @@ interface Column<T> {
   width?: string;
 }
 
-interface DataTableProps<T> {
+interface DataTableProps<T extends object> {
   columns: Column<T>[];
   data: T[];
   emptyText?: string;
   maxHeight?: number;
 }
 
-export default function DataTable<T extends Record<string, unknown>>({
+export default function DataTable<T extends object>({
   columns,
   data,
   emptyText = "No data available",

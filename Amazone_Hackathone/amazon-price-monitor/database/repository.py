@@ -385,6 +385,7 @@ class MonitoringRepository:
             df = pd.DataFrame(rows, columns=["asin", "title", "seller_name", "location",
                                              "price", "availability", "is_fba", "timestamp"])
             if not df.empty:
+                df["price"] = pd.to_numeric(df["price"], errors="coerce")
                 df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
             return df
 
@@ -392,43 +393,48 @@ class MonitoringRepository:
     # Read — Listings / Offers
     # -----------------------------------------------------------------------
 
-    def get_latest_offers(self, asin: str) -> list[dict]:
-        """Returns the most recent listing row per seller for an ASIN."""
-        with self.session_factory() as session:
-            # Subquery: max timestamp per seller for this asin
-            sub = (
-                select(
-                    Listing.seller_id,
-                    func.max(Listing.timestamp).label("max_ts"),
-                )
-                .where(Listing.asin == asin)
-                .group_by(Listing.seller_id)
-                .subquery()
-            )
-            stmt = (
-                select(Listing, Seller, Location)
-                .join(Seller, Listing.seller_id == Seller.seller_id)
-                .outerjoin(Location, Listing.location_id == Location.id)
-                .join(sub, (Listing.seller_id == sub.c.seller_id) & (Listing.timestamp == sub.c.max_ts))
-                .where(Listing.asin == asin)
-                .order_by(Listing.price.asc())
-            )
-            return [
-                {
-                    "asin": l.asin,
-                    "seller_id": l.seller_id,
-                    "seller_name": s.name,
-                    "location": loc.pincode if loc else None,
-                    "price": float(l.price),
-                    "mrp": float(l.mrp) if l.mrp else None,
-                    "is_buybox": l.is_buybox,
-                    "is_fba": l.is_fba,
-                    "availability": l.availability,
-                    "seller_rating": float(l.seller_rating) if l.seller_rating else None,
-                    "timestamp": l.timestamp.isoformat(),
-                }
-                for l, s, loc in session.execute(stmt).all()
-            ]
+    def get_latest_offers(self, asin: str, location: str | None = None) -> list[dict]:
+        """
+        Return the most recent offer per seller for an ASIN.
+
+        When `location` is provided, latest rows are resolved within that
+        location first so the caller gets true location-aware comparisons.
+        """
+        df = self.listings_frame(asin)
+        if df.empty:
+            return []
+
+        if location:
+            df = df[df["location"] == location].copy()
+            if df.empty:
+                return []
+
+        latest = (
+            df.sort_values(["seller_id", "timestamp", "price"], ascending=[True, True, False])
+            .groupby("seller_id", as_index=False)
+            .tail(1)
+            .sort_values(["price", "seller_name"])
+        )
+
+        return [
+            {
+                "asin": row["asin"],
+                "title": row.get("title"),
+                "seller_id": row["seller_id"],
+                "seller_name": row.get("seller_name"),
+                "location": row.get("location"),
+                "price": float(row["price"]) if pd.notna(row["price"]) else None,
+                "mrp": float(row["mrp"]) if pd.notna(row.get("mrp")) else None,
+                "is_buybox": bool(row.get("is_buybox", False)),
+                "is_fba": bool(row.get("is_fba", False)),
+                "availability": row.get("availability"),
+                "seller_rating": (
+                    float(row["seller_rating"]) if pd.notna(row.get("seller_rating")) else None
+                ),
+                "timestamp": row["timestamp"].isoformat() if hasattr(row["timestamp"], "isoformat") else str(row["timestamp"]),
+            }
+            for _, row in latest.iterrows()
+        ]
 
     def listings_frame(self, asin: str | None = None) -> pd.DataFrame:
         with self.session_factory() as session:
@@ -436,12 +442,15 @@ class MonitoringRepository:
                 select(
                     Listing.asin,
                     Product.title,
+                    Listing.seller_id,
                     Seller.name.label("seller_name"),
                     Location.pincode.label("location"),
                     Listing.price,
+                    Listing.mrp,
                     Listing.is_buybox,
                     Listing.is_fba,
                     Listing.availability,
+                    Listing.seller_rating,
                     Listing.timestamp,
                 )
                 .join(Product, Listing.asin == Product.asin)
@@ -452,9 +461,27 @@ class MonitoringRepository:
             if asin:
                 stmt = stmt.where(Listing.asin == asin)
             rows = session.execute(stmt).all()
-            df = pd.DataFrame(rows, columns=["asin", "title", "seller_name", "location",
-                                             "price", "is_buybox", "is_fba", "availability", "timestamp"])
+            df = pd.DataFrame(
+                rows,
+                columns=[
+                    "asin",
+                    "title",
+                    "seller_id",
+                    "seller_name",
+                    "location",
+                    "price",
+                    "mrp",
+                    "is_buybox",
+                    "is_fba",
+                    "availability",
+                    "seller_rating",
+                    "timestamp",
+                ],
+            )
             if not df.empty:
+                df["price"] = pd.to_numeric(df["price"], errors="coerce")
+                df["mrp"] = pd.to_numeric(df["mrp"], errors="coerce")
+                df["seller_rating"] = pd.to_numeric(df["seller_rating"], errors="coerce")
                 df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
             return df
 
@@ -562,7 +589,12 @@ class MonitoringRepository:
         unacknowledged_only: bool = False,
     ) -> list[dict]:
         with self.session_factory() as session:
-            stmt = select(Alert).order_by(Alert.triggered_at.desc()).limit(limit)
+            stmt = (
+                select(Alert, Seller.name.label("seller_name"))
+                .outerjoin(Seller, Alert.seller_id == Seller.seller_id)
+                .order_by(Alert.triggered_at.desc())
+                .limit(limit)
+            )
             if asin:
                 stmt = stmt.where(Alert.asin == asin)
             if unacknowledged_only:
@@ -573,6 +605,7 @@ class MonitoringRepository:
                     "rule_id": a.rule_id,
                     "asin": a.asin,
                     "seller_id": a.seller_id,
+                    "seller_name": seller_name,
                     "condition": a.condition,
                     "message": a.message,
                     "severity": a.severity,
@@ -581,7 +614,7 @@ class MonitoringRepository:
                     "triggered_at": a.triggered_at.isoformat(),
                     "acknowledged_at": a.acknowledged_at.isoformat() if a.acknowledged_at else None,
                 }
-                for a in session.scalars(stmt).all()
+                for a, seller_name in session.execute(stmt).all()
             ]
 
     def has_recent_alert(

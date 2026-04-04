@@ -95,9 +95,9 @@ export interface AnalyticsSummary {
 export interface PriceTrend {
   asin: string;
   trends: { date: string; seller_name: string; price: number }[];
-  overall_min: number;
-  overall_max: number;
-  overall_avg: number;
+  overall_min: number | null;
+  overall_max: number | null;
+  overall_avg: number | null;
 }
 
 export interface BuyBoxOwnership {
@@ -106,6 +106,99 @@ export interface BuyBoxOwnership {
   events: number;
   total: number;
   ownership_pct: number;
+}
+
+export interface CompetitorComparisonRow {
+  seller_id: string;
+  seller_name: string;
+  price: number;
+  mrp: number | null;
+  seller_rating: number | null;
+  is_buybox: boolean;
+  is_fba: boolean;
+  availability: string | null;
+  gap_to_leader: number;
+  gap_to_leader_pct: number;
+  is_price_leader: boolean;
+  price_changes: number;
+  latest_change_pct: number | null;
+  last_changed_at: string | null;
+  significant_drop_detected: boolean;
+  alert_severity: string | null;
+  timestamp: string;
+}
+
+export interface PriceLeader {
+  seller_id: string;
+  seller_name: string;
+  leader_events: number;
+  leader_share_pct: number;
+  avg_lead_margin_pct: number | null;
+}
+
+export interface FrequentPriceChanger {
+  seller_id: string;
+  seller_name: string;
+  changes: number;
+  drops: number;
+  avg_change_pct: number | null;
+  latest_change_pct: number | null;
+  last_changed_at: string | null;
+}
+
+export interface UndercuttingStrategy {
+  seller_id: string;
+  seller_name: string;
+  undercut_events: number;
+  share_of_battles_pct: number;
+  avg_undercut_pct: number;
+  max_undercut_pct: number;
+  latest_undercut_pct: number | null;
+  dominant_strategy: string;
+  last_event_at: string | null;
+}
+
+export interface SignificantDropAlert {
+  seller_id: string;
+  seller_name: string;
+  previous_price: number;
+  new_price: number;
+  drop_pct: number;
+  severity: string;
+  message: string;
+  timestamp: string;
+}
+
+export interface CompetitorIntelligence {
+  asin: string;
+  title: string | null;
+  location: string | null;
+  refreshed_at: string | null;
+  significant_drop_threshold_pct: number;
+  summary: {
+    seller_count: number;
+    current_average_price: number | null;
+    current_spread: number | null;
+    current_leader: {
+      seller_id: string;
+      seller_name: string;
+      price: number;
+    } | null;
+  };
+  current_comparison: CompetitorComparisonRow[];
+  historical_trends: PriceTrend["trends"];
+  price_leaders: PriceLeader[];
+  frequent_price_changers: FrequentPriceChanger[];
+  undercutting_strategies: UndercuttingStrategy[];
+  significant_drop_alerts: SignificantDropAlert[];
+  current_undercutting: {
+    seller_id: string;
+    seller_name: string;
+    price: number;
+    next_competitor_price: number;
+    undercut_pct: number;
+    strategy: string;
+  } | null;
 }
 
 function normalizeOffer(raw: JsonObject): Offer {
@@ -131,7 +224,7 @@ export function normalizeAlert(raw: JsonObject): Alert {
   return {
     alert_type: typeof condition.type === "string" ? condition.type : "alert",
     asin: String(raw.asin ?? ""),
-    seller_name: stringOrNull(raw.seller_name),
+    seller_name: stringOrNull(raw.seller_name) ?? stringOrNull(raw.seller_id),
     location: stringOrNull(raw.location),
     severity: typeof raw.severity === "string" ? raw.severity : "info",
     message: String(raw.message ?? ""),
@@ -214,7 +307,18 @@ export const api = {
     const raw = await get<JsonObject>(`/analytics/summary${asin ? `?asin=${asin}` : ""}`);
     return normalizeSummary(raw);
   },
-  priceTrends: (asin: string) => get<PriceTrend>(`/analytics/price-trends/${asin}`),
+  priceTrends: (asin: string, loc?: string) =>
+    get<PriceTrend>(`/analytics/price-trends/${asin}${loc ? `?location=${loc}` : ""}`),
+  competitorIntelligence: (asin: string, options?: { location?: string; significantDropPct?: number }) => {
+    const params = new URLSearchParams();
+    if (options?.location) params.set("location", options.location);
+    if (typeof options?.significantDropPct === "number") {
+      params.set("significant_drop_pct", String(options.significantDropPct));
+    }
+    const query = params.toString();
+    const suffix = query ? `?${query}` : "";
+    return get<CompetitorIntelligence>(`/analytics/competitor-intelligence/${asin}${suffix}`);
+  },
   undercutting: () => get<AnalyticsSummary["undercutting_events"]>("/analytics/undercutting"),
   buyBoxOwnership: () => get<BuyBoxOwnership[]>("/analytics/buy-box-ownership"),
   heatmap: (asin?: string) =>

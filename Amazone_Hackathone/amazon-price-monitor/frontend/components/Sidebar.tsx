@@ -18,7 +18,7 @@ import clsx from "clsx";
 const NAV = [
   { href: "/",              label: "Overview",      icon: LayoutDashboard },
   { href: "/products",      label: "Products",      icon: ShoppingCart },
-  { href: "/prices",        label: "Price Trends",  icon: TrendingUp },
+  { href: "/prices",        label: "Competitor Intel", icon: TrendingUp },
   { href: "/sellers",       label: "Sellers",       icon: Users },
   { href: "/buybox",        label: "Buy Box",       icon: Zap },
   { href: "/analytics",     label: "Analytics",     icon: BarChart2 },

@@ -7,6 +7,7 @@ All methods return plain Python dicts or Pandas DataFrames so callers
 from __future__ import annotations
 
 from datetime import timezone
+from typing import Any
 
 import pandas as pd
 
@@ -20,6 +21,216 @@ settings = get_settings()
 class AnalyticsService:
     def __init__(self, repository: MonitoringRepository) -> None:
         self.repo = repository
+
+    def _listing_history(
+        self,
+        asin: str | None = None,
+        location: str | None = None,
+    ) -> pd.DataFrame:
+        """
+        Normalize listing history to one row per ASIN × seller × timestamp.
+
+        Listing snapshots may contain repeated rows across locations for the
+        same scrape moment. For cross-location analysis we collapse those rows
+        so repricing analytics are not artificially inflated.
+        """
+        frame = self.repo.listings_frame(asin)
+        if frame.empty:
+            return frame
+
+        if location:
+            frame = frame[frame["location"] == location].copy()
+            if frame.empty:
+                return frame
+
+        grouped = (
+            frame.sort_values(["asin", "seller_id", "timestamp", "price"])
+            .groupby(["asin", "seller_id", "seller_name", "timestamp"], as_index=False)
+            .agg(
+                title=("title", "first"),
+                price=("price", "mean"),
+                mrp=("mrp", "first"),
+                is_buybox=("is_buybox", "max"),
+                is_fba=("is_fba", "max"),
+                availability=("availability", "first"),
+                seller_rating=("seller_rating", "mean"),
+            )
+        )
+        grouped["price"] = grouped["price"].round(2)
+        grouped["location"] = location
+        if "seller_rating" in grouped.columns:
+            grouped["seller_rating"] = grouped["seller_rating"].round(2)
+        return grouped.sort_values(["timestamp", "price", "seller_name"]).reset_index(drop=True)
+
+    def _change_activity(self, history: pd.DataFrame) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
+        """Derive seller repricing activity metrics from normalized listing history."""
+        if history.empty:
+            return history, []
+
+        ordered = history.sort_values(["seller_id", "timestamp"]).copy()
+        ordered["prev_price"] = ordered.groupby("seller_id")["price"].shift(1)
+        ordered["changed"] = ordered["prev_price"].notna() & (ordered["price"] != ordered["prev_price"])
+        ordered["change_pct"] = (
+            (ordered["price"] - ordered["prev_price"])
+            .div(ordered["prev_price"])
+            .mul(100)
+            .round(2)
+        )
+        ordered["drop_pct"] = (
+            (ordered["prev_price"] - ordered["price"])
+            .div(ordered["prev_price"])
+            .mul(100)
+            .round(2)
+        )
+
+        stats: list[dict[str, Any]] = []
+        for (seller_id, seller_name), group in ordered.groupby(["seller_id", "seller_name"], dropna=False):
+            changed_rows = group[group["changed"]]
+            latest_change = group[group["prev_price"].notna()].tail(1)
+            latest_change_pct = (
+                float(latest_change["change_pct"].iloc[0]) if not latest_change.empty else None
+            )
+            last_changed_at = (
+                changed_rows["timestamp"].max().isoformat() if not changed_rows.empty else None
+            )
+            avg_change_pct = (
+                round(float(changed_rows["change_pct"].abs().mean()), 2)
+                if not changed_rows.empty else None
+            )
+
+            stats.append(
+                {
+                    "seller_id": seller_id,
+                    "seller_name": seller_name,
+                    "changes": int(changed_rows["changed"].sum()),
+                    "drops": int((changed_rows["change_pct"] < 0).sum()),
+                    "avg_change_pct": avg_change_pct,
+                    "latest_change_pct": latest_change_pct,
+                    "last_changed_at": last_changed_at,
+                }
+            )
+
+        stats.sort(key=lambda item: (-item["changes"], str(item["seller_name"])))
+        return ordered, stats
+
+    def _classify_undercut(self, pct: float) -> str:
+        if pct >= 5:
+            return "aggressive"
+        if pct >= 2:
+            return "tactical"
+        return "surgical"
+
+    def _leaderboard_and_undercuts(
+        self,
+        history: pd.DataFrame,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """
+        Calculate cheapest-seller leadership and undercut events over time.
+        """
+        if history.empty:
+            return [], []
+
+        snapshot_total = int(history["timestamp"].nunique())
+        leader_rows: list[dict[str, Any]] = []
+        undercutting_events: list[dict[str, Any]] = []
+
+        for timestamp, group in history.groupby("timestamp", sort=True):
+            priced = group.dropna(subset=["price"]).sort_values(["price", "seller_name"])
+            if priced.empty:
+                continue
+
+            min_price = float(priced.iloc[0]["price"])
+            leaders = priced[priced["price"] == min_price]
+            distinct_prices = priced["price"].drop_duplicates().sort_values()
+            second_price = float(distinct_prices.iloc[1]) if len(distinct_prices) > 1 else None
+            lead_margin_pct = (
+                round((second_price - min_price) / second_price * 100, 2)
+                if second_price and second_price > 0 else None
+            )
+
+            for _, row in leaders.iterrows():
+                leader_rows.append(
+                    {
+                        "seller_id": row["seller_id"],
+                        "seller_name": row.get("seller_name"),
+                        "timestamp": timestamp,
+                        "lead_margin_pct": lead_margin_pct,
+                    }
+                )
+
+            if lead_margin_pct and lead_margin_pct > 0 and len(leaders) == 1:
+                winner = leaders.iloc[0]
+                undercutting_events.append(
+                    {
+                        "asin": winner["asin"],
+                        "seller_id": winner["seller_id"],
+                        "seller_name": winner.get("seller_name"),
+                        "price": min_price,
+                        "next_competitor_price": second_price,
+                        "undercut_pct": lead_margin_pct,
+                        "strategy": self._classify_undercut(lead_margin_pct),
+                        "timestamp": timestamp.isoformat(),
+                    }
+                )
+
+        leaderboard: list[dict[str, Any]] = []
+        if leader_rows:
+            leader_df = pd.DataFrame(leader_rows)
+            for (seller_id, seller_name), group in leader_df.groupby(["seller_id", "seller_name"], dropna=False):
+                margins = group["lead_margin_pct"].dropna()
+                leaderboard.append(
+                    {
+                        "seller_id": seller_id,
+                        "seller_name": seller_name,
+                        "leader_events": int(len(group)),
+                        "leader_share_pct": round(float(len(group) / snapshot_total * 100), 2),
+                        "avg_lead_margin_pct": (
+                            round(float(margins.mean()), 2) if not margins.empty else None
+                        ),
+                    }
+                )
+
+        leaderboard.sort(key=lambda item: (-item["leader_events"], str(item["seller_name"])))
+        return leaderboard, undercutting_events
+
+    def _significant_drop_alerts(
+        self,
+        changed_history: pd.DataFrame,
+        threshold_pct: float,
+    ) -> list[dict[str, Any]]:
+        if changed_history.empty:
+            return []
+
+        drops = changed_history[
+            changed_history["prev_price"].notna() & (changed_history["drop_pct"] >= threshold_pct)
+        ].copy()
+        if drops.empty:
+            return []
+
+        drops = drops.sort_values(["timestamp", "drop_pct"], ascending=[False, False])
+        return [
+            {
+                "seller_id": row["seller_id"],
+                "seller_name": row.get("seller_name"),
+                "previous_price": float(row["prev_price"]),
+                "new_price": float(row["price"]),
+                "drop_pct": float(row["drop_pct"]),
+                "severity": self._severity_for_drop(float(row["drop_pct"]), threshold_pct),
+                "message": (
+                    f"{row.get('seller_name') or row['seller_id']} cut {row['asin']} "
+                    f"by {float(row['drop_pct']):.1f}% to Rs {float(row['price']):.2f}"
+                ),
+                "timestamp": row["timestamp"].isoformat(),
+            }
+            for _, row in drops.iterrows()
+        ]
+
+    def _severity_for_drop(self, drop_pct: float, threshold_pct: float) -> str:
+        if drop_pct >= max(10.0, threshold_pct * 2):
+            return "critical"
+        if drop_pct >= max(7.5, threshold_pct * 1.5):
+            return "warning"
+        return "info"
 
     # -----------------------------------------------------------------------
     # Summary dashboard
@@ -38,6 +249,7 @@ class AnalyticsService:
         prices = self.repo.price_history_frame(asin)
         buy_box = self.repo.buy_box_frame(asin)
         listings = self.repo.latest_market_snapshot()
+        listing_history = self._listing_history(asin)
 
         if asin and not listings.empty:
             listings = listings[listings["asin"] == asin]
@@ -56,15 +268,14 @@ class AnalyticsService:
         if prices.empty:
             return empty
 
-        changes = (
-            prices.sort_values("timestamp")
-            .assign(prev=lambda df: df.groupby(["asin", "seller_name"])["price"].shift(1))
-            .assign(changed=lambda df: df["price"] != df["prev"])
-            .groupby("seller_name", dropna=True)["changed"]
-            .sum()
-            .sort_values(ascending=False)
-            .head(10)
-        )
+        _, change_stats = self._change_activity(listing_history)
+        frequent_price_changers = [
+            {
+                "seller_name": row["seller_name"],
+                "changes": row["changes"],
+            }
+            for row in change_stats[:10]
+        ]
 
         seller_market_share: list[dict] = []
         if not listings.empty:
@@ -105,10 +316,7 @@ class AnalyticsService:
             "products_tracked": int(prices["asin"].nunique()),
             "average_market_price": round(float(prices["price"].dropna().mean()), 2),
             "min_price_seller": min_price_seller,
-            "frequent_price_changers": [
-                {"seller_name": seller, "changes": int(n)}
-                for seller, n in changes.items()
-            ],
+            "frequent_price_changers": frequent_price_changers,
             "buy_box_win_rate": buy_box_win_rate,
             "undercutting_events": self.detect_undercutting(listings),
             "seller_market_share": seller_market_share,
@@ -118,6 +326,191 @@ class AnalyticsService:
     # -----------------------------------------------------------------------
     # Price-drop detection
     # -----------------------------------------------------------------------
+
+    def seller_price_trends(
+        self,
+        asin: str,
+        location: str | None = None,
+    ) -> dict[str, Any]:
+        """Daily average price trend for every seller competing on one ASIN."""
+        frame = self._listing_history(asin, location=location)
+        if frame.empty:
+            return {
+                "asin": asin,
+                "trends": [],
+                "overall_min": None,
+                "overall_max": None,
+                "overall_avg": None,
+            }
+
+        frame = frame.dropna(subset=["price"]).copy()
+        frame["date"] = frame["timestamp"].dt.strftime("%Y-%m-%d")
+        daily = (
+            frame.groupby(["date", "seller_name"])["price"]
+            .mean()
+            .round(2)
+            .reset_index()
+        )
+
+        return {
+            "asin": asin,
+            "trends": daily.to_dict(orient="records"),
+            "overall_min": float(frame["price"].min()),
+            "overall_max": float(frame["price"].max()),
+            "overall_avg": round(float(frame["price"].mean()), 2),
+        }
+
+    def build_competitor_intelligence(
+        self,
+        asin: str,
+        location: str | None = None,
+        significant_drop_pct: float | None = None,
+    ) -> dict[str, Any]:
+        """Assemble the ASIN-level competitor comparison payload for the dashboard."""
+        threshold_pct = significant_drop_pct or settings.price_drop_threshold_pct
+        history = self._listing_history(asin, location=location)
+        trends = self.seller_price_trends(asin, location=location)
+
+        if history.empty:
+            return {
+                "asin": asin,
+                "title": None,
+                "location": location,
+                "refreshed_at": None,
+                "significant_drop_threshold_pct": threshold_pct,
+                "summary": {
+                    "seller_count": 0,
+                    "current_average_price": None,
+                    "current_spread": None,
+                    "current_leader": None,
+                },
+                "current_comparison": [],
+                "historical_trends": [],
+                "price_leaders": [],
+                "frequent_price_changers": [],
+                "undercutting_strategies": [],
+                "significant_drop_alerts": [],
+                "current_undercutting": None,
+            }
+
+        changed_history, change_stats = self._change_activity(history)
+        price_leaders, undercutting_events = self._leaderboard_and_undercuts(history)
+        significant_drop_alerts = self._significant_drop_alerts(changed_history, threshold_pct)
+
+        latest_rows = (
+            history.sort_values(["seller_id", "timestamp", "price"], ascending=[True, True, False])
+            .groupby("seller_id", as_index=False)
+            .tail(1)
+            .sort_values(["price", "seller_name"])
+            .reset_index(drop=True)
+        )
+
+        leader_row = latest_rows.iloc[0]
+        leader_price = float(leader_row["price"])
+        max_price = float(latest_rows["price"].max())
+        current_spread = round(max_price - leader_price, 2)
+        current_average_price = round(float(latest_rows["price"].mean()), 2)
+        refreshed_at = latest_rows["timestamp"].max()
+
+        change_map = {row["seller_id"]: row for row in change_stats}
+        latest_alert_map: dict[str, dict[str, Any]] = {}
+        for row in significant_drop_alerts:
+            latest_alert_map.setdefault(str(row["seller_id"]), row)
+
+        current_undercutting = None
+        if len(latest_rows) > 1:
+            second_price = float(latest_rows.iloc[1]["price"])
+            undercut_pct = round((second_price - leader_price) / second_price * 100, 2)
+            if undercut_pct > 0:
+                current_undercutting = {
+                    "seller_id": leader_row["seller_id"],
+                    "seller_name": leader_row.get("seller_name"),
+                    "price": leader_price,
+                    "next_competitor_price": second_price,
+                    "undercut_pct": undercut_pct,
+                    "strategy": self._classify_undercut(undercut_pct),
+                }
+
+        current_comparison: list[dict[str, Any]] = []
+        for _, row in latest_rows.iterrows():
+            seller_id = row["seller_id"]
+            seller_changes = change_map.get(seller_id, {})
+            price_value = float(row["price"])
+            gap_amount = round(price_value - leader_price, 2)
+            gap_pct = round((gap_amount / leader_price) * 100, 2) if leader_price else 0.0
+            drop_alert = latest_alert_map.get(seller_id)
+
+            current_comparison.append(
+                {
+                    "seller_id": seller_id,
+                    "seller_name": row.get("seller_name"),
+                    "price": price_value,
+                    "mrp": float(row["mrp"]) if pd.notna(row.get("mrp")) else None,
+                    "seller_rating": (
+                        float(row["seller_rating"]) if pd.notna(row.get("seller_rating")) else None
+                    ),
+                    "is_buybox": bool(row.get("is_buybox", False)),
+                    "is_fba": bool(row.get("is_fba", False)),
+                    "availability": row.get("availability"),
+                    "gap_to_leader": gap_amount,
+                    "gap_to_leader_pct": gap_pct,
+                    "is_price_leader": seller_id == leader_row["seller_id"],
+                    "price_changes": int(seller_changes.get("changes", 0)),
+                    "latest_change_pct": seller_changes.get("latest_change_pct"),
+                    "last_changed_at": seller_changes.get("last_changed_at"),
+                    "significant_drop_detected": bool(drop_alert),
+                    "alert_severity": drop_alert.get("severity") if drop_alert else None,
+                    "timestamp": row["timestamp"].isoformat(),
+                }
+            )
+
+        undercutting_strategies: list[dict[str, Any]] = []
+        if undercutting_events:
+            undercut_df = pd.DataFrame(undercutting_events)
+            total_battles = len(undercut_df)
+            for (seller_id, seller_name), group in undercut_df.groupby(["seller_id", "seller_name"], dropna=False):
+                strategies = group["strategy"].value_counts()
+                undercutting_strategies.append(
+                    {
+                        "seller_id": seller_id,
+                        "seller_name": seller_name,
+                        "undercut_events": int(len(group)),
+                        "share_of_battles_pct": round(float(len(group) / total_battles * 100), 2),
+                        "avg_undercut_pct": round(float(group["undercut_pct"].mean()), 2),
+                        "max_undercut_pct": round(float(group["undercut_pct"].max()), 2),
+                        "latest_undercut_pct": round(float(group.iloc[-1]["undercut_pct"]), 2),
+                        "dominant_strategy": str(strategies.idxmax()),
+                        "last_event_at": str(group.iloc[-1]["timestamp"]),
+                    }
+                )
+            undercutting_strategies.sort(
+                key=lambda item: (-item["undercut_events"], -item["avg_undercut_pct"])
+            )
+
+        return {
+            "asin": asin,
+            "title": leader_row.get("title"),
+            "location": location,
+            "refreshed_at": refreshed_at.isoformat() if hasattr(refreshed_at, "isoformat") else None,
+            "significant_drop_threshold_pct": threshold_pct,
+            "summary": {
+                "seller_count": int(latest_rows["seller_id"].nunique()),
+                "current_average_price": current_average_price,
+                "current_spread": current_spread,
+                "current_leader": {
+                    "seller_id": leader_row["seller_id"],
+                    "seller_name": leader_row.get("seller_name"),
+                    "price": leader_price,
+                },
+            },
+            "current_comparison": current_comparison,
+            "historical_trends": trends["trends"],
+            "price_leaders": price_leaders,
+            "frequent_price_changers": change_stats,
+            "undercutting_strategies": undercutting_strategies,
+            "significant_drop_alerts": significant_drop_alerts[:20],
+            "current_undercutting": current_undercutting,
+        }
 
     def detect_price_drops(
         self,
@@ -310,12 +703,24 @@ class AnalyticsService:
                         f"{prev_buy_box.get('seller_name')} -> {latest_buy_box.get('seller_name')}"
                     )
             else:
-                history = self.repo.get_price_history(asin, seller_id=seller_id)
-                if len(history) < 2:
-                    continue
+                latest: dict[str, Any] | None = None
+                prev: dict[str, Any] | None = None
 
-                latest = history[-1]
-                prev = history[-2]
+                if seller_id:
+                    listing_history = self._listing_history(asin)
+                    listing_history = listing_history[listing_history["seller_id"] == seller_id]
+                    if len(listing_history) >= 2:
+                        rows = listing_history.sort_values("timestamp").to_dict(orient="records")
+                        prev = rows[-2]
+                        latest = rows[-1]
+
+                if latest is None or prev is None:
+                    history = self.repo.get_price_history(asin, seller_id=seller_id)
+                    if len(history) < 2:
+                        continue
+                    latest = history[-1]
+                    prev = history[-2]
+
                 old_val = prev["price"]
                 new_val = latest["price"]
 
@@ -325,7 +730,11 @@ class AnalyticsService:
                         drop_pct = (old_val - new_val) / old_val * 100
                         if drop_pct >= threshold:
                             triggered = True
-                            msg = f"Price dropped {drop_pct:.1f}% (Rs {old_val} -> Rs {new_val}) for {asin}"
+                            seller_label = latest.get("seller_name") or seller_id or "market"
+                            msg = (
+                                f"{seller_label} dropped {asin} by {drop_pct:.1f}% "
+                                f"(Rs {old_val} -> Rs {new_val})"
+                            )
 
                 elif cond_type == "price_above":
                     threshold = float(cond.get("value", 0))

@@ -228,26 +228,28 @@ def get_price_ohlc(
     tags=["Analytics"],
     summary="Daily average price trend per seller",
 )
-def get_price_trends(asin: str) -> dict:
-    frame = repository.price_history_frame(asin)
-    if frame.empty:
-        return {"asin": asin, "trends": [], "overall_min": None, "overall_max": None, "overall_avg": None}
+def get_price_trends(
+    asin: str,
+    location: str | None = Query(default=None, description="Optional pincode filter"),
+) -> dict:
+    return analytics.seller_price_trends(asin, location=location)
 
-    frame = frame.dropna(subset=["price"])
-    frame["date"] = frame["timestamp"].dt.normalize().astype(str)
-    daily = (
-        frame.groupby(["date", "seller_name"])["price"]
-        .mean()
-        .round(2)
-        .reset_index()
+
+@app.get(
+    "/analytics/competitor-intelligence/{asin}",
+    tags=["Analytics"],
+    summary="Current competitor comparison, leader board, undercutting and drop alerts",
+)
+def get_competitor_intelligence(
+    asin: str,
+    location: str | None = Query(default=None, description="Optional pincode filter"),
+    significant_drop_pct: float = Query(default=5.0, ge=0.1, le=100.0),
+) -> dict:
+    return analytics.build_competitor_intelligence(
+        asin,
+        location=location,
+        significant_drop_pct=significant_drop_pct,
     )
-    return {
-        "asin":        asin,
-        "trends":      daily.to_dict(orient="records"),
-        "overall_min": float(frame["price"].min()),
-        "overall_max": float(frame["price"].max()),
-        "overall_avg": round(float(frame["price"].mean()), 2),
-    }
 
 
 # ===========================================================================
@@ -311,10 +313,7 @@ def get_latest_listings(
     asin: str,
     location: str | None = Query(default=None),
 ) -> list[dict]:
-    offers = repository.get_latest_offers(asin)
-    if location:
-        offers = [o for o in offers if o.get("location") == location]
-    return offers
+    return repository.get_latest_offers(asin, location=location)
 
 
 @app.get(

@@ -212,6 +212,7 @@ class AlertOut(CamelBase):
     rule_id: int | None = None
     asin: str
     seller_id: str | None = None
+    seller_name: str | None = None
     condition: dict[str, Any]
     message: str
     severity: str

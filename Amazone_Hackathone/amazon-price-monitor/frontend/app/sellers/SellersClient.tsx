@@ -14,6 +14,10 @@ const COLORS = ["#3b82f6","#8b5cf6","#06b6d4","#10b981","#f59e0b","#ef4444"];
 
 function Loader(){return <div style={{display:'flex',justifyContent:'center',padding:60}}><div className="animate-spin" style={{width:28,height:28,borderRadius:'50%',border:'3px solid var(--border)',borderTopColor:'#3b82f6'}}/></div>}
 
+function shortSellerName(value: string | null | undefined) {
+  return typeof value === "string" && value.trim() ? value.trim().split(/\s+/)[0] : "Unknown";
+}
+
 function Badge({v}:{v:string}){
   const c = v==='FBA'?{bg:'rgba(59,130,246,0.15)',color:'#3b82f6'}:{bg:'rgba(148,163,184,0.12)',color:'#94a3b8'};
   return <span style={{fontSize:10,fontWeight:700,padding:'2px 7px',borderRadius:5,background:c.bg,color:c.color}}>{v}</span>;
@@ -38,7 +42,7 @@ export default function SellersClient() {
   });
 
   const radarData = ranking.slice(0,6).map(r => ({
-    seller: r.seller_name.split(" ")[0],
+    seller: shortSellerName(r.seller_name),
     "Buy Box %": r.buy_box_win_rate_pct,
     "Market Share %": r.market_share_pct,
   }));
@@ -103,7 +107,7 @@ export default function SellersClient() {
             <BarChart data={ranking.slice(0,8)} margin={{top:4,right:10,left:-20,bottom:0}}>
               <CartesianGrid strokeDasharray="3 3" stroke="var(--border-muted)" vertical={false} />
               <XAxis dataKey="seller_name" tick={{fill:'var(--text-muted)',fontSize:10}}
-                tickFormatter={v => v.split(" ")[0]} />
+                tickFormatter={v => shortSellerName(typeof v === "string" ? v : undefined)} />
               <YAxis tick={{fill:'var(--text-muted)',fontSize:11}} unit="%" />
               <Tooltip
                 contentStyle={{background:'var(--bg-card)',border:'1px solid var(--border)',borderRadius:8,fontSize:12}}

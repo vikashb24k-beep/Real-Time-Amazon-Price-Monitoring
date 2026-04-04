@@ -132,9 +132,10 @@ CREATE INDEX IF NOT EXISTS idx_listings_buybox          ON listings (asin, is_bu
 CREATE INDEX IF NOT EXISTS idx_listings_seller_asin     ON listings (seller_id, asin, timestamp DESC);
 -- Price range / cheapest offer
 CREATE INDEX IF NOT EXISTS idx_listings_price           ON listings (asin, price);
--- Recent data partial index (last 90 days) — accelerates dashboard queries
-CREATE INDEX IF NOT EXISTS idx_listings_recent          ON listings (asin, timestamp DESC)
-    WHERE timestamp >= NOW() - INTERVAL '90 days';
+-- Recent-first composite index for dashboard queries.
+-- Avoid NOW() in a partial-index predicate because PostgreSQL requires
+-- predicate functions to be IMMUTABLE.
+CREATE INDEX IF NOT EXISTS idx_listings_recent          ON listings (timestamp DESC, asin);
 
 -- ---------------------------------------------------------------------------
 -- 5. PRICE_HISTORY  (immutable, append-only time-series)
@@ -404,7 +405,7 @@ RETURNS TABLE (
     price       NUMERIC,
     seller_id   VARCHAR,
     seller_name VARCHAR,
-    timestamp   TIMESTAMPTZ
+    captured_at TIMESTAMPTZ
 )
 LANGUAGE sql STABLE AS $$
     SELECT
@@ -412,7 +413,7 @@ LANGUAGE sql STABLE AS $$
         ph.price,
         ph.seller_id,
         s.name,
-        ph.timestamp
+        ph.timestamp AS captured_at
     FROM price_history ph
     LEFT JOIN sellers s ON s.seller_id = ph.seller_id
     WHERE ph.asin = p_asin

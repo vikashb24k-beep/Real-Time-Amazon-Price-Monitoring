@@ -16,6 +16,10 @@ function numberOrNull(value: unknown): number | null {
   return typeof value === "number" ? value : null;
 }
 
+function labelOrFallback(value: unknown, fallback = "Unknown"): string {
+  return typeof value === "string" && value.trim() ? value : fallback;
+}
+
 export interface Product {
   asin: string;
   title: string;
@@ -356,13 +360,23 @@ export const api = {
   sellers: async () => {
     const rows = await get<JsonObject[]>("/sellers");
     return rows.map((row) => ({
-      seller_id: stringOrNull(row.seller_id) ?? undefined,
-      seller_name: String(row.name ?? row.seller_name ?? ""),
+      seller_id: stringOrNull(row.seller_id) ?? stringOrNull(row.sellerId) ?? undefined,
+      seller_name: labelOrFallback(row.name ?? row.seller_name ?? row.sellerName),
       rating: numberOrNull(row.rating),
-      fulfillment_type: stringOrNull(row.fulfillment_type),
+      fulfillment_type: stringOrNull(row.fulfillment_type) ?? stringOrNull(row.fulfillmentType),
     })) as Seller[];
   },
-  sellerRanking: () => get<SellerRanking[]>("/sellers/ranking"),
+  sellerRanking: async () => {
+    const rows = await get<JsonObject[]>("/sellers/ranking");
+    return rows.map((row) => ({
+      seller_id: stringOrNull(row.seller_id) ?? stringOrNull(row.sellerId) ?? undefined,
+      seller_name: labelOrFallback(row.seller_name ?? row.sellerName),
+      buy_box_win_rate_pct:
+        numberOrNull(row.buy_box_win_rate_pct) ?? numberOrNull(row.buyBoxWinRatePct) ?? 0,
+      market_share_pct:
+        numberOrNull(row.market_share_pct) ?? numberOrNull(row.marketSharePct) ?? 0,
+    })) as SellerRanking[];
+  },
   buyBoxHistory: (asin: string, location?: string) =>
     get<BuyBoxEvent[]>(`/buy-box-history/${asin}${location ? `?location=${location}` : ""}`),
   buyBoxCurrent: (options?: { asin?: string; locations?: string[] }) => {
